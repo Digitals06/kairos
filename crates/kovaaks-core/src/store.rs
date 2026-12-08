@@ -435,15 +435,33 @@ impl Store {
             // keep rendering the pre-v8 palette by seeding their colors from
             // TIER_PALETTE; new benches may leave entries empty to inherit
             // the bench accent color.
-            conn.execute(
-                "ALTER TABLE custom_benchmarks ADD COLUMN tier_colors TEXT NOT NULL DEFAULT '[]'",
-                [],
-            )?;
-            let mut stmt = conn.prepare("SELECT id, tier_names FROM custom_benchmarks")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(stmt);
+            //
+            // Transactional + column-gated on purpose: an interrupted run can
+            // leave the column added while `user_version` is still 7. The gate
+            // makes such a store recover (no "duplicate column name"), and the
+            // single transaction means the schema change and the seed land
+            // together or not at all. Do not "simplify" this back.
+            let has_tier_colors = {
+                let mut stmt = conn.prepare("PRAGMA table_info(custom_benchmarks)")?;
+                let columns = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                columns.iter().any(|name| name == "tier_colors")
+            };
+            conn.execute_batch("BEGIN;")?;
+            if !has_tier_colors {
+                conn.execute(
+                    "ALTER TABLE custom_benchmarks ADD COLUMN tier_colors TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )?;
+            }
+            let rows = {
+                let mut stmt = conn.prepare("SELECT id, tier_names FROM custom_benchmarks")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
             for (id, tier_names) in rows {
                 let count = serde_json::from_str::<Vec<String>>(&tier_names)
                     .map(|names| names.len())
@@ -458,6 +476,7 @@ impl Store {
                     params![serde_json::to_string(&colors)?, id],
                 )?;
             }
+            conn.execute_batch("COMMIT;")?;
         }
         if version < 9 {
             // v9: personal per-scenario targets (v0.6.0). User data, keyed by
@@ -1129,9 +1148,11 @@ impl Store {
 
     // ----- personal scenario goals (v0.6.0) -------------------------------
 
-    /// Set (or overwrite) one scenario's personal target. `deadline` is a
-    /// `YYYY-MM-DD` date or `None`; blank is treated as `None`. The store is
-    /// the user-data boundary, so target/deadline are validated here.
+    /// Set (or overwrite) one scenario's personal target. The scenario name is
+    /// stored verbatim — real KovaaK's names carry leading/trailing spaces and
+    /// every join compares exactly. `deadline` is a `YYYY-MM-DD` date or
+    /// `None`; blank is treated as `None`. The store is the user-data
+    /// boundary, so target/deadline are validated here.
     pub fn set_scenario_goal(
         &self,
         steam_id: &str,
@@ -1139,8 +1160,7 @@ impl Store {
         target: f64,
         deadline: Option<&str>,
     ) -> Result<()> {
-        let scenario = scenario.trim();
-        if scenario.is_empty() {
+        if scenario.trim().is_empty() {
             return Err(crate::Error::InvalidGoal(
                 "scenario name must not be empty".to_string(),
             ));
@@ -1158,12 +1178,13 @@ impl Store {
         Ok(())
     }
 
-    /// Remove one scenario's target. Returns whether a row was removed.
+    /// Remove one scenario's target, matching the name verbatim. Returns
+    /// whether a row was removed.
     pub fn clear_scenario_goal(&self, steam_id: &str, scenario: &str) -> Result<bool> {
         let conn = self.lock();
         let n = conn.execute(
             "DELETE FROM scenario_goals WHERE steam_id = ?1 AND scenario = ?2",
-            params![steam_id, scenario.trim()],
+            params![steam_id, scenario],
         )?;
         Ok(n > 0)
     }

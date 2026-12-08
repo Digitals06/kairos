@@ -6,8 +6,10 @@
    * author-supplied thresholds per scenario, tier names, and one of three
    * aggregation rules (all scenarios / top N per subcategory / global energy).
    * The rank preview calls a Rust command that runs the real engine
-   * (kovaaks_core::custom::rank_custom), so what the author sees before
-   * saving is what they get after — no mirrored rule to drift.
+   * (kovaaks_core::custom::rank_custom), so the rule is the same one used
+   * when saving. The numbers can still move: the saved bench is ranked
+   * against your current bests, while the preview uses the scores in the
+   * draft, and your data can change after the draft was loaded.
    */
   import {
     customBenchPreview,

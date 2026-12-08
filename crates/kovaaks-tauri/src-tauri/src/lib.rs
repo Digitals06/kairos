@@ -2119,8 +2119,9 @@ pub mod commands {
             .store
             .set_scenario_goal(&steam_id, &scenario, target, deadline.as_deref())
             .map_err(|e| e.to_string())?;
-        // Re-read so the DTO carries the normalized name/deadline.
-        let name = scenario.trim();
+        // Re-read so the DTO carries the stored name/deadline. The name is
+        // matched verbatim (real KovaaK's names can be padded).
+        let name = scenario.as_str();
         let saved = state
             .store
             .scenario_goals(&steam_id)
@@ -2387,8 +2388,11 @@ pub mod commands {
         let Ok(row) = custom_row(bench) else {
             return preview_fallback(bench);
         };
-        // Scores are the draft's own row scores (duplicates: last wins), so
-        // the preview answers "what would this save rank right now?".
+        // Scores are the draft's own row scores (duplicates: last wins). Same
+        // rank RULE as a saved bench, but not the same score freshness: a save
+        // is ranked against the player's current bests (snapshot + plays),
+        // while the preview uses the scores carried in the draft. They can
+        // differ if data changed since the draft was loaded.
         let scores: std::collections::HashMap<String, f64> = bench
             .scenarios
             .iter()

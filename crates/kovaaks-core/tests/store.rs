@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, TimeZone, Utc};
 use kovaaks_core::{
+    store::{CustomBenchRow, CustomScenarioRow},
     BenchmarkProgress, CategoryProgress, PlayRecord, PlayerProfile, ScenarioEntry, SnapshotWrite,
     Store,
 };
@@ -845,6 +846,31 @@ fn scenario_goal_rejects_invalid_targets_and_deadlines() {
 }
 
 #[test]
+fn scenario_goals_store_names_verbatim() {
+    let path = temp_db("goals-verbatim");
+    let store = Store::open(&path).expect("open store");
+    // Real KovaaK's names can carry padding; goals must keep it exactly.
+    let padded = "  Padded Name ";
+    store
+        .set_scenario_goal(SID, padded, 500.0, None)
+        .expect("set padded goal");
+    let goals = store.scenario_goals(SID).expect("list goals");
+    assert_eq!(goals.len(), 1);
+    assert_eq!(
+        goals[0].scenario, padded,
+        "goal name must be stored verbatim, not trimmed"
+    );
+    assert!(
+        store.clear_scenario_goal(SID, padded).expect("clear"),
+        "verbatim name must match the stored row"
+    );
+    assert!(store.scenario_goals(SID).expect("after clear").is_empty());
+    // An all-whitespace name is still rejected.
+    assert!(store.set_scenario_goal(SID, "   ", 500.0, None).is_err());
+    cleanup_db(&path);
+}
+
+#[test]
 fn migration_from_v8_adds_scenario_goals_table() {
     let path = temp_db("goals-migrate");
     {
@@ -891,6 +917,89 @@ fn migration_from_v8_adds_scenario_goals_table() {
         .set_scenario_goal(SID, "VT Pasu", 720.0, None)
         .expect("set after migration");
     assert_eq!(store.scenario_goals(SID).expect("list").len(), 1);
+    cleanup_db(&path);
+}
+
+/// Minimal valid custom bench row for migration fixtures.
+fn custom_bench_fixture() -> CustomBenchRow {
+    CustomBenchRow {
+        id: 0,
+        name: "Migration Bench".to_string(),
+        abbreviation: "MB".to_string(),
+        color: "#b08d57".to_string(),
+        tier_colors: Vec::new(),
+        rule: "all".to_string(),
+        top_n: 0,
+        tier_names: vec!["Bronze".to_string(), "Gold".to_string()],
+        scenarios: vec![CustomScenarioRow {
+            scenario: "VT Pasu Novice S5".to_string(),
+            category: "Flicking".to_string(),
+            subcategory: "Main".to_string(),
+            thresholds: vec![40000.0, 80000.0],
+        }],
+    }
+}
+
+/// A run interrupted between the v8 ALTER and the `user_version` stamp leaves
+/// the column present at version 7; the next open must recover instead of
+/// failing on `duplicate column name`. A fresh v7 (no column) must still seed.
+#[test]
+fn migration_recovers_from_interrupted_v8() {
+    // --- interrupted: column present, user_version still 7 ---
+    let path = temp_db("v8-interrupted");
+    {
+        let store = Store::open(&path).expect("open store");
+        store
+            .create_custom_bench(SID, &custom_bench_fixture())
+            .expect("create bench");
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).expect("raw open");
+        conn.execute_batch("PRAGMA user_version = 7;")
+            .expect("rewind to v7, keeping tier_colors");
+    }
+    let store = Store::open(&path).expect("interrupted v8 must recover");
+    let benches = store.custom_benches(SID).expect("list benches");
+    assert_eq!(benches.len(), 1, "bench must survive the recovery");
+    assert_eq!(benches[0].tier_names.len(), 2);
+    assert!(
+        !benches[0].tier_colors.is_empty(),
+        "recovered store must seed tier colors"
+    );
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&path).expect("raw open");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 9, "recovery must stamp the current schema");
+    }
+    cleanup_db(&path);
+
+    // --- fresh v7: no column yet, migration still adds + seeds it ---
+    let path = temp_db("v8-fresh");
+    {
+        let store = Store::open(&path).expect("open store");
+        store
+            .create_custom_bench(SID, &custom_bench_fixture())
+            .expect("create bench");
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).expect("raw open");
+        conn.execute_batch(
+            "ALTER TABLE custom_benchmarks DROP COLUMN tier_colors;
+             PRAGMA user_version = 7;",
+        )
+        .expect("rewind to a column-less v7");
+    }
+    let store = Store::open(&path).expect("fresh v7 must migrate");
+    let benches = store.custom_benches(SID).expect("list benches");
+    assert_eq!(benches.len(), 1);
+    assert_eq!(
+        benches[0].tier_colors.len(),
+        2,
+        "fresh migration must seed one color per tier"
+    );
     cleanup_db(&path);
 }
 
