@@ -1475,6 +1475,74 @@ pub mod commands {
         .await?
     }
 
+    /// Map the core per-scenario series into the wire DTOs shared by the
+    /// registry detail path and the custom-bench detail path: PB progression,
+    /// plateau/CV summary (delayed-PB view, same semantics as the consistency
+    /// module), source label, and the single-point neutral rule.
+    fn scenario_history_dtos(
+        series: Vec<kovaaks_core::metrics::ScenarioSeries>,
+    ) -> Vec<ScenarioHistorySeries> {
+        series
+            .into_iter()
+            .map(|s| {
+                // PB progression + plateau analytics straight from the
+                // point stream (delayed PB view shared with the
+                // consistency module's semantics).
+                let mut running = 0.0_f64;
+                let mut pb_points: Vec<ScenarioHistoryPoint> = Vec::new();
+                for p in &s.points {
+                    if (p.score as f64) > running {
+                        running = p.score as f64;
+                        pb_points.push(ScenarioHistoryPoint {
+                            captured_at: p.at.to_rfc3339(),
+                            score: p.score,
+                            from_play: p.from_play,
+                        });
+                    }
+                }
+                let raw: Vec<(chrono::DateTime<chrono::Utc>, f64)> =
+                    s.points.iter().map(|p| (p.at, p.score as f64)).collect();
+                let cs = kovaaks_core::consistency::scenario_consistency(&raw);
+                let first = s.points.first().map(|p| p.score as f64);
+                // A single point is never a PB "progression" nor a
+                // plateau: surface both as neutral.
+                let pb_points = if s.points.len() <= 1 {
+                    Vec::new()
+                } else {
+                    pb_points
+                };
+                ScenarioHistorySeries {
+                    scenario: s.scenario,
+                    category: s.category,
+                    source: match s.source {
+                        kovaaks_core::metrics::ScenarioSeriesSource::Snapshot => {
+                            ScenarioHistorySource::Snapshot
+                        }
+                        kovaaks_core::metrics::ScenarioSeriesSource::Local => {
+                            ScenarioHistorySource::Local
+                        }
+                    },
+                    points: s
+                        .points
+                        .into_iter()
+                        .map(|p| ScenarioHistoryPoint {
+                            captured_at: p.at.to_rfc3339(),
+                            score: p.score,
+                            from_play: p.from_play,
+                        })
+                        .collect(),
+                    pb_points,
+                    plateau: PlateauInfo {
+                        days_since_pb: cs.plateau_days,
+                        plateaued: cs.plateaued,
+                        cv: cs.cv,
+                        best: cs.best.max(first.unwrap_or(0.0)),
+                    },
+                }
+            })
+            .collect()
+    }
+
     /// Detail for a user-defined benchmark. No snapshot history exists, so the
     /// chart is built from local plays; tiers/thresholds come from the author's
     /// ladder (via `custom::rank_custom`).
@@ -1515,6 +1583,16 @@ pub mod commands {
             .collect();
 
         let mut plays: Vec<PlayPoint> = Vec::new();
+        // Typed mirror of `plays` (same rows, same query) for the chart-series
+        // builder; `PlayPoint` only exists for the wire string timestamps.
+        let mut typed_plays: Vec<(String, chrono::DateTime<chrono::Utc>, f64)> = Vec::new();
+        // Scenario list + category labels for the chart come from the bench
+        // definition (author's subcategories), in the author's order.
+        let definition: Vec<(String, String)> = dto
+            .scenarios
+            .iter()
+            .map(|s| (s.scenario.clone(), s.subcategory.clone()))
+            .collect();
         let mut metrics: BTreeMap<String, kovaaks_core::Metrics> = BTreeMap::new();
         for scenario_dto in &dto.scenarios {
             let history = state
@@ -1527,6 +1605,7 @@ pub mod commands {
                     played_at: rec.played_at.to_rfc3339(),
                     score: rec.score,
                 });
+                typed_plays.push((rec.scenario.clone(), rec.played_at, rec.score));
             }
             if !history.is_empty() {
                 let m = kovaaks_core::metrics_for_scenario_plays(
@@ -1539,6 +1618,7 @@ pub mod commands {
             }
         }
         plays.sort_by(|a, b| a.played_at.cmp(&b.played_at));
+        typed_plays.sort_by_key(|p| p.1);
 
         let scenario_ranks: Vec<ScenarioRank> = dto
             .scenarios
@@ -1566,7 +1646,9 @@ pub mod commands {
                 progress: 0,
                 rank_tier: dto.rank.clone(),
             }],
-            scenario_history: Vec::new(),
+            scenario_history: scenario_history_dtos(
+                kovaaks_core::metrics::build_scenario_history_from_plays(&definition, &typed_plays),
+            ),
             rank_tiers,
             scenario_metrics: metrics,
         })
@@ -1695,66 +1777,9 @@ pub mod commands {
             // to local CSV plays for scenarios without a synced score (see
             // kovaaks_core::metrics::build_scenario_history). `plays` already
             // carries typed timestamps — no string round-trip.
-            let scenario_history: Vec<ScenarioHistorySeries> =
-                kovaaks_core::metrics::build_scenario_history(&history, &plays)
-                    .into_iter()
-                    .map(|s| {
-                        // PB progression + plateau analytics straight from the
-                        // point stream (delayed PB view shared with the
-                        // consistency module's semantics).
-                        let mut running = 0.0_f64;
-                        let mut pb_points: Vec<ScenarioHistoryPoint> = Vec::new();
-                        for p in &s.points {
-                            if (p.score as f64) > running {
-                                running = p.score as f64;
-                                pb_points.push(ScenarioHistoryPoint {
-                                    captured_at: p.at.to_rfc3339(),
-                                    score: p.score,
-                                    from_play: p.from_play,
-                                });
-                            }
-                        }
-                        let raw: Vec<(chrono::DateTime<chrono::Utc>, f64)> =
-                            s.points.iter().map(|p| (p.at, p.score as f64)).collect();
-                        let cs = kovaaks_core::consistency::scenario_consistency(&raw);
-                        let first = s.points.first().map(|p| p.score as f64);
-                        // A single point is never a PB "progression" nor a
-                        // plateau: surface both as neutral.
-                        let pb_points = if s.points.len() <= 1 {
-                            Vec::new()
-                        } else {
-                            pb_points
-                        };
-                        ScenarioHistorySeries {
-                            scenario: s.scenario,
-                            category: s.category,
-                            source: match s.source {
-                                kovaaks_core::metrics::ScenarioSeriesSource::Snapshot => {
-                                    ScenarioHistorySource::Snapshot
-                                }
-                                kovaaks_core::metrics::ScenarioSeriesSource::Local => {
-                                    ScenarioHistorySource::Local
-                                }
-                            },
-                            points: s
-                                .points
-                                .into_iter()
-                                .map(|p| ScenarioHistoryPoint {
-                                    captured_at: p.at.to_rfc3339(),
-                                    score: p.score,
-                                    from_play: p.from_play,
-                                })
-                                .collect(),
-                            pb_points,
-                            plateau: PlateauInfo {
-                                days_since_pb: cs.plateau_days,
-                                plateaued: cs.plateaued,
-                                cv: cs.cv,
-                                best: cs.best.max(first.unwrap_or(0.0)),
-                            },
-                        }
-                    })
-                    .collect();
+            let scenario_history = scenario_history_dtos(
+                kovaaks_core::metrics::build_scenario_history(&history, &plays),
+            );
 
             Ok(BenchmarkDetail {
                 card,
@@ -2888,6 +2913,52 @@ pub mod commands {
                 bytes: rgba.into(),
             })
             .map_err(|e| e.to_string())
+    }
+
+    /// Pin the shared series→DTO mapping (registry + custom detail paths):
+    /// running-high PB list, single-point neutral rule, plateau summary.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use chrono::TimeZone;
+
+        fn series(points: &[(i64, i64)]) -> kovaaks_core::metrics::ScenarioSeries {
+            kovaaks_core::metrics::ScenarioSeries {
+                scenario: "GridShot".to_string(),
+                category: "Clicking".to_string(),
+                source: kovaaks_core::metrics::ScenarioSeriesSource::Local,
+                points: points
+                    .iter()
+                    .map(|(t, score)| kovaaks_core::metrics::ScenarioPoint {
+                        at: chrono::Utc.timestamp_opt(*t, 0).unwrap(),
+                        score: *score,
+                        from_play: true,
+                    })
+                    .collect(),
+            }
+        }
+
+        #[test]
+        fn dtos_emit_running_high_pb_points() {
+            let out = scenario_history_dtos(vec![series(&[(100, 500), (200, 400), (300, 600)])]);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].scenario, "GridShot");
+            assert_eq!(out[0].category, "Clicking");
+            assert_eq!(out[0].points.len(), 3, "every merged point is kept");
+            let pbs: Vec<i64> = out[0].pb_points.iter().map(|p| p.score).collect();
+            assert_eq!(pbs, vec![500, 600], "running highs only");
+            assert_eq!(out[0].plateau.best, 600.0);
+        }
+
+        #[test]
+        fn dtos_treat_a_single_point_as_neutral() {
+            let out = scenario_history_dtos(vec![series(&[(100, 500)])]);
+            assert!(out[0].pb_points.is_empty(), "one point is not a PB run");
+            assert!(!out[0].plateau.plateaued);
+            assert_eq!(out[0].plateau.cv, 0.0);
+            assert_eq!(out[0].plateau.best, 500.0);
+            assert_eq!(out[0].plateau.days_since_pb, 0.0);
+        }
     }
 }
 

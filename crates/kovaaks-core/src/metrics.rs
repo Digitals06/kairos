@@ -245,6 +245,24 @@ fn snapshot_points_raw(
         .collect()
 }
 
+/// Per-scenario series for an explicit ordered scenario list: calls
+/// [`series_for_scenario`] once per entry and keeps the input order, dropping
+/// scenarios with no data (there or via the shared merge path).
+fn scenario_series_for(
+    scenarios: &[(String, String)],
+    history: &[crate::store::StoredSnapshot],
+    local_plays: &[(String, DateTime<Utc>, f64)],
+) -> Vec<ScenarioSeries> {
+    let mut out = Vec::new();
+    for (scenario, category) in scenarios {
+        if let Some(series) = series_for_scenario(history, local_plays, scenario, category.clone())
+        {
+            out.push(series);
+        }
+    }
+    out
+}
+
 /// Build per-scenario chart series for one benchmark.
 ///
 /// Scenario order follows the latest snapshot (API document order); scenarios
@@ -280,19 +298,15 @@ pub fn build_scenario_history(
         }
     }
 
-    let mut out = Vec::new();
-    for row in &latest.scenarios {
-        if let Some(series) =
-            series_for_scenario(history, local_plays, &row.scenario, row.category.clone())
-        {
-            out.push(series);
-        }
-    }
-    for (scenario, category) in extras {
-        if let Some(series) = series_for_scenario(history, local_plays, &scenario, category) {
-            out.push(series);
-        }
-    }
+    // Ordered scenario list: latest-snapshot document order, then the extras
+    // (most-recent snapshot first).
+    let mut ordered: Vec<(String, String)> = latest
+        .scenarios
+        .iter()
+        .map(|row| (row.scenario.clone(), row.category.clone()))
+        .collect();
+    ordered.extend(extras);
+    let mut out = scenario_series_for(&ordered, history, local_plays);
     // Local-only scenarios (never in any snapshot, unattributable via rows):
     // include when the player has plays for them — appended alphabetically.
     // (Reachable only when the caller passes plays for scenarios absent from
@@ -322,6 +336,22 @@ pub fn build_scenario_history(
         }
     }
     out
+}
+
+/// Build per-scenario chart series for a bench with NO synced snapshots (user-
+/// defined benchmarks): the scenario list and category labels come from the
+/// bench definition (the author's subcategories), in the author's order, and
+/// every point is a local play.
+///
+/// Scenarios with no plays are omitted (the shared merge path returns `None`
+/// when its merged run history is empty). The merge/new-high rule is exactly
+/// the one [`build_scenario_history`] uses — the single owner is
+/// [`crate::series`]; this function does not re-implement any filtering.
+pub fn build_scenario_history_from_plays(
+    scenarios: &[(String, String)],
+    local_plays: &[(String, DateTime<Utc>, f64)],
+) -> Vec<ScenarioSeries> {
+    scenario_series_for(scenarios, &[], local_plays)
 }
 
 // ---------- internals ----------

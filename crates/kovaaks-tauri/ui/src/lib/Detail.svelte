@@ -503,9 +503,10 @@
         {/if}
         {#if detail.card.benchmark_id > 0}
           <button class="btn btn-small" title="Open this difficulty's shared scenario set in KovaaK's" onclick={() => detail && launchBenchmark(detail.card.benchmark_id)}>Launch in KovaaK's</button>
-          {#if onanalytics}
-            <button class="btn btn-small" onclick={onanalytics}>All scenarios</button>
-          {/if}
+        {/if}
+        {#if onanalytics}
+          <!-- Registry and custom benches both carry per-scenario series now. -->
+          <button class="btn btn-small" onclick={onanalytics}>All scenarios</button>
         {/if}
         <RankBadge tier={detail.card.rank} />
       </div>

@@ -1,7 +1,7 @@
 //! Unit tests for the scenario-history builder with local-play fallback:
 //! scenarios without a synced (score > 0) entry must still chart from local
 //! CSV plays.
-use kovaaks_core::metrics::build_scenario_history;
+use kovaaks_core::metrics::{build_scenario_history, build_scenario_history_from_plays};
 
 use chrono::TimeZone;
 
@@ -162,4 +162,58 @@ fn snapshot_series_falls_back_to_local_when_all_points_echo_plays() {
     assert_eq!(out[0].points.len(), 1);
     assert_eq!(out[0].points[0].score, 1180);
     assert!(out[0].points[0].from_play);
+}
+
+/// Custom benches have no synced snapshots at all: the scenario list and the
+/// category labels come from the bench definition (author's subcategories), in
+/// the author's order — never alphabetical, never snapshot order.
+#[test]
+fn scenario_history_from_plays_uses_definition_order_and_subcategories() {
+    let definition: Vec<(String, String)> = vec![
+        ("B".to_string(), "Sub2".to_string()),
+        ("A".to_string(), "Sub1".to_string()),
+        ("Ghost".to_string(), "Sub3".to_string()),
+    ];
+    let local = plays(&[("A", 100, 500.0), ("B", 200, 700.0)]);
+    let out = build_scenario_history_from_plays(&definition, &local);
+    let names: Vec<&str> = out.iter().map(|s| s.scenario.as_str()).collect();
+    assert_eq!(names, vec!["B", "A"], "definition order, not alphabetical");
+    assert_eq!(out[0].category, "Sub2");
+    assert_eq!(out[1].category, "Sub1");
+    assert!(
+        out.iter().all(|s| s.source.as_str() == "local"),
+        "every point is a local play: no snapshot source"
+    );
+    assert!(
+        out.iter().all(|s| s.points.iter().all(|p| p.from_play)),
+        "all points must be flagged as plays"
+    );
+    assert!(
+        !names.contains(&"Ghost"),
+        "a scenario with no plays is omitted"
+    );
+}
+
+/// The shared merge rule (new-highs only) still applies; this pins that the
+/// plays-only door does not bypass `crate::series` filtering.
+#[test]
+fn scenario_history_from_plays_filters_to_new_highs() {
+    let definition = vec![("S".to_string(), "Sub".to_string())];
+    let local = plays(&[("S", 100, 100.0), ("S", 200, 90.0), ("S", 300, 120.0)]);
+    let out = build_scenario_history_from_plays(&definition, &local);
+    assert_eq!(out.len(), 1);
+    let scores: Vec<i64> = out[0].points.iter().map(|p| p.score).collect();
+    assert_eq!(
+        scores,
+        vec![100, 120],
+        "non-improving replay (90) must be filtered"
+    );
+    let times: Vec<i64> = out[0].points.iter().map(|p| p.at.timestamp()).collect();
+    assert_eq!(times, vec![100, 300], "points stay chronological");
+}
+
+#[test]
+fn scenario_history_from_plays_is_empty_without_plays() {
+    let definition = vec![("S".to_string(), "Sub".to_string())];
+    assert!(build_scenario_history_from_plays(&definition, &[]).is_empty());
 }
