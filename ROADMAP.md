@@ -175,12 +175,18 @@ easing/shadow tokens stay cherry-picked by hand.
 - [x] Scenario goals: a personal target per scenario ("720 on Pasu by
       December") with the countdown on the weak-spot strip
 
+## v0.7.0
+
+- [ ] Local-day day counts: weekly, streak and calendar buckets follow your
+      local calendar day instead of UTC, so a late-night play lands on the day
+      you actually played it
+- [ ] Taskbar jump list: right-click the icon for Launch KovaaK's and your
+      three favourite benchmarks
+
 ## Later candidates (unscoped)
 
 Pick and order these when a later cycle starts. Nothing here is promised.
 
-- **Taskbar jump list** — right-click the icon for Launch KovaaK's and your
-  three favourite benchmarks
 - **Localization skeleton** — all UI strings in one module (English + French
   first), so translations don't mean a refactor later
 
