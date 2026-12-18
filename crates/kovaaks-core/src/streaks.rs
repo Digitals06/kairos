@@ -1,10 +1,12 @@
 //! Play streaks & XP-lite meta-progression (`v0.2.0` roadmap item).
 //!
 //! Streaks are derived purely from the local plays table: a "day" counts when
-//! at least one KovaaK's play was ingested that UTC day, and the current
-//! streak allows a one-day rest gap without breaking. XP awards are simple,
-//! deterministic milestones so the number stays explainable: +10 XP for every
-//! new personal best in a tracked scenario's merged series.
+//! at least one KovaaK's play was ingested that LOCAL calendar day (the play
+//! timestamp is converted with the system time zone at that instant), and the
+//! current streak allows a one-day rest gap without breaking. Streaks reset at
+//! local midnight — a play at 00:30 local belongs to the new day. XP awards are
+//! simple, deterministic milestones so the number stays explainable: +10 XP
+//! for every new personal best in a tracked scenario's merged series.
 
 use crate::store::Store;
 
@@ -67,14 +69,29 @@ pub fn streaks_from_days(
     (current, best)
 }
 
+/// Streak summary in the system time zone for the current instant.
 pub fn streak_summary(store: &Store, steam_id: &str) -> crate::Result<StreakSummary> {
+    streak_summary_at(store, steam_id, chrono::Utc::now(), &chrono::Local)
+}
+
+/// [`streak_summary`] with an injectable `now` and time zone for tests.
+///
+/// Day buckets are the LOCAL calendar dates of each play (converted per
+/// timestamp with `tz`, so DST is handled across history), and `today` is the
+/// local date of `now`.
+pub fn streak_summary_at<Tz: chrono::TimeZone>(
+    store: &Store,
+    steam_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    tz: &Tz,
+) -> crate::Result<StreakSummary> {
     let timestamps = store.all_play_dates(steam_id)?;
     let total_plays = timestamps.len() as u32;
-    // Day buckets are UTC by design (one fixed boundary, deterministic tests);
-    // a late-local-evening play counts on its UTC calendar day.
-    let days: std::collections::HashSet<chrono::NaiveDate> =
-        timestamps.iter().map(|ts| ts.date_naive()).collect();
-    let today = chrono::Utc::now().date_naive();
+    let days: std::collections::HashSet<chrono::NaiveDate> = timestamps
+        .iter()
+        .map(|ts| crate::day::local_date(*ts, tz))
+        .collect();
+    let today = crate::day::local_date(now, tz);
     let (current, best) = streaks_from_days(&days, today);
     let day_xp = (days.len().min(10_000)) as u64 * 25;
 
@@ -249,5 +266,90 @@ mod tests {
             d(2026, 9, 14),
         ]);
         assert_eq!(streaks_from_days(&s, d(2026, 9, 14)), (2, 4));
+    }
+
+    // ----- local-day bucketing (injectable offset + now) ----------------
+
+    fn temp_store(tag: &str) -> (crate::store::Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "streak-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&dir);
+        let store = crate::store::Store::open(&dir).unwrap();
+        (store, dir)
+    }
+
+    fn record_play_at(store: &crate::store::Store, sid: &str, ts: chrono::DateTime<chrono::Utc>) {
+        let rec = crate::types::PlayRecord {
+            scenario: "s".into(),
+            played_at: ts,
+            score: 100.0,
+            hit_count: 10,
+            avg_fps: 240.0,
+            source: crate::types::PlaySource::Csv,
+        };
+        assert!(store
+            .record_play(sid, &rec, &format!("csv-{}", ts.timestamp()))
+            .unwrap());
+    }
+
+    fn utc(y: i32, m: u32, day: u32, h: u32, min: u32) -> chrono::DateTime<chrono::Utc> {
+        use chrono::TimeZone;
+        chrono::Utc
+            .with_ymd_and_hms(y, m, day, h, min, 0)
+            .single()
+            .expect("valid utc")
+    }
+
+    #[test]
+    fn streak_summary_at_buckets_by_local_day() {
+        let (store, dir) = temp_store("local-day");
+        let sid = "76561190000000001";
+        // 23:30 UTC on Sep 13 → Sep 14 01:30 local at +02:00.
+        record_play_at(&store, sid, utc(2026, 9, 13, 23, 30));
+        let now = utc(2026, 9, 15, 12, 0);
+
+        let plus_two = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let shifted = streak_summary_at(&store, sid, now, &plus_two).unwrap();
+        assert_eq!(
+            (shifted.current, shifted.best),
+            (1, 1),
+            "play lands on Sep 14 local = yesterday of Sep 15"
+        );
+
+        let zero = chrono::FixedOffset::east_opt(0).unwrap();
+        let utc_based = streak_summary_at(&store, sid, now, &zero).unwrap();
+        assert_eq!(
+            (utc_based.current, utc_based.best),
+            (0, 1),
+            "on the UTC date Sep 13 the run is stale by Sep 15"
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn streak_summary_at_day_xp_uses_local_days() {
+        let (store, dir) = temp_store("local-day-xp");
+        let sid = "76561190000000002";
+        // Two plays inside one +02:00 local day (Sep 15): 2026-09-14 23:30Z
+        // = Sep 15 01:30 local, 2026-09-15 10:00Z = Sep 15 12:00 local. At
+        // UTC offset 0 they fall on two different UTC days (Sep 14, Sep 15).
+        record_play_at(&store, sid, utc(2026, 9, 14, 23, 30));
+        record_play_at(&store, sid, utc(2026, 9, 15, 10, 0));
+        let now = utc(2026, 9, 15, 14, 0);
+
+        let plus_two = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let local = streak_summary_at(&store, sid, now, &plus_two).unwrap();
+        assert_eq!(local.xp, 25, "one local day × 25 XP, no PB events");
+
+        let zero = chrono::FixedOffset::east_opt(0).unwrap();
+        let utc_based = streak_summary_at(&store, sid, now, &zero).unwrap();
+        assert_eq!(utc_based.xp, 50, "two UTC days × 25 XP");
+        let _ = std::fs::remove_file(&dir);
     }
 }

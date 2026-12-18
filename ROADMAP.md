@@ -177,7 +177,7 @@ easing/shadow tokens stay cherry-picked by hand.
 
 ## v0.7.0
 
-- [ ] Local-day day counts: weekly, streak and calendar buckets follow your
+- [x] Local-day day counts: weekly, streak and calendar buckets follow your
       local calendar day instead of UTC, so a late-night play lands on the day
       you actually played it
 - [ ] Taskbar jump list: right-click the icon for Launch KovaaK's and your

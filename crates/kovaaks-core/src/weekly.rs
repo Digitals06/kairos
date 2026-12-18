@@ -20,7 +20,7 @@ pub struct ImprovementRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeeklyReport {
-    /// UTC week start (the report covers the trailing 7 days).
+    /// UTC week start (the trailing-7-day instant window).
     pub since: chrono::DateTime<chrono::Utc>,
     /// Number of days (of the 7) with at least one play.
     pub days_played: u32,
@@ -41,7 +41,8 @@ pub struct WeeklyReport {
     pub level_progress_pct: u32,
     /// Full 12-step Greek ladder (name, cumulative XP threshold) for the frieze.
     pub level_steps: Vec<(String, u64)>,
-    /// Plays per calendar day, trailing 7 days, oldest → newest (torch strip).
+    /// Plays per local calendar day, trailing 7 days, oldest → newest (torch
+    /// strip).
     pub plays_per_day: [u32; 7],
     /// Top 5 improvements by delta (improving then regressing rows).
     pub improvements: Vec<ImprovementRow>,
@@ -50,24 +51,41 @@ pub struct WeeklyReport {
     pub rank_changes: Vec<(i64, String, String, String)>,
 }
 
-/// Aggregate the trailing-7-day report. `now` is injectable for tests.
+/// Aggregate the trailing-7-day report in the system local zone. `now` is
+/// injectable for tests.
+///
+/// The window bound (`since`) is a UTC instant; day-derived values
+/// (`days_played`, `plays_per_day`, the streak) bucket by the player's local
+/// calendar day, converted per timestamp so DST is handled.
 pub fn weekly_report(
     store: &Store,
     steam_id: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> crate::Result<WeeklyReport> {
+    weekly_report_at(store, steam_id, now, &chrono::Local)
+}
+
+/// [`weekly_report`] with an injectable time zone for deterministic tests.
+pub fn weekly_report_at<Tz: chrono::TimeZone>(
+    store: &Store,
+    steam_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    tz: &Tz,
+) -> crate::Result<WeeklyReport> {
     let since = now - chrono::Duration::days(7);
 
-    // Plays inside the week (from the plays table, all scenarios).
+    // Plays inside the week (from the plays table, all scenarios). The
+    // instant filter stays UTC; day buckets below are local calendar days.
     let all_plays = store.all_play_dates(steam_id)?;
     let week_plays: Vec<chrono::DateTime<chrono::Utc>> = all_plays
         .iter()
         .filter(|ts| **ts >= since)
         .copied()
         .collect();
-    // Day buckets are UTC by design (one fixed boundary, deterministic tests).
-    let days: std::collections::HashSet<chrono::NaiveDate> =
-        week_plays.iter().map(|ts| ts.date_naive()).collect();
+    let days: std::collections::HashSet<chrono::NaiveDate> = week_plays
+        .iter()
+        .map(|ts| crate::day::local_date(*ts, tz))
+        .collect();
     let days_played = days.len() as u32;
     // Distinct scenarios: approximate via plays scenarios this week.
     let scenarios_played: u32 = store.plays_scenarios(steam_id)?.len() as u32;
@@ -212,13 +230,14 @@ pub fn weekly_report(
         }
     }
 
-    let streak =
-        crate::streaks::streak_summary(store, steam_id).unwrap_or(crate::streaks::StreakSummary {
+    let streak = crate::streaks::streak_summary_at(store, steam_id, now, tz).unwrap_or(
+        crate::streaks::StreakSummary {
             current: 0,
             best: 0,
             total_plays: 0,
             xp: 0,
-        });
+        },
+    );
     let level = crate::streaks::level_from_xp(streak.xp);
     Ok(WeeklyReport {
         since,
@@ -237,8 +256,12 @@ pub fn weekly_report(
             .collect(),
         plays_per_day: {
             let mut counts = [0u32; 7];
+            // Slot 0 anchors on the local date of the window start (`since`).
+            // Clamp both ends so DST-offset shifts near midnight can never
+            // index outside 0..=6.
+            let since_day = crate::day::local_date(since, tz);
             for ts in &week_plays {
-                let day = (ts.date_naive() - since.date_naive())
+                let day = (crate::day::local_date(*ts, tz) - since_day)
                     .num_days()
                     .clamp(0, 6) as usize;
                 counts[day] += 1;
@@ -251,8 +274,8 @@ pub fn weekly_report(
     })
 }
 
-/// Dense day-by-day play counts for the trailing `days`-day calendar window,
-/// oldest first and ending today (UTC).
+/// Dense day-by-day play counts for the trailing `days`-day calendar window
+/// in the system local zone, oldest first and ending today (local date).
 ///
 /// Missing days are zero-filled here, in the backend, so the wire payload is a
 /// gap-free array the heatmap can lay out without client-side hole patching.
@@ -261,24 +284,56 @@ pub fn plays_calendar(
     steam_id: &str,
     days: u32,
 ) -> crate::Result<Vec<(chrono::NaiveDate, u32)>> {
-    plays_calendar_at(store, steam_id, days, chrono::Utc::now().date_naive())
+    let today = crate::day::system_today(chrono::Utc::now());
+    plays_calendar_at(store, steam_id, days, today)
 }
 
-/// [`plays_calendar`] with an injectable `today` for tests.
+/// [`plays_calendar`] with an injectable `today` for tests; buckets with the
+/// system local zone.
 pub fn plays_calendar_at(
     store: &Store,
     steam_id: &str,
     days: u32,
     today: chrono::NaiveDate,
 ) -> crate::Result<Vec<(chrono::NaiveDate, u32)>> {
+    plays_calendar_in(store, steam_id, days, today, &chrono::Local)
+}
+
+/// [`plays_calendar_at`] with an injectable time zone for deterministic tests.
+///
+/// Reads raw UTC play timestamps (one query) and buckets them by local
+/// calendar day per timestamp. The UTC pre-filter is one day wider than the
+/// local window start so any real time zone offset (±14h, DST) is covered;
+/// the local-date range check does the exact windowing.
+pub fn plays_calendar_in<Tz: chrono::TimeZone>(
+    store: &Store,
+    steam_id: &str,
+    days: u32,
+    today: chrono::NaiveDate,
+    tz: &Tz,
+) -> crate::Result<Vec<(chrono::NaiveDate, u32)>> {
     let days = days.max(1);
     let start = today - chrono::Duration::days(days as i64 - 1);
-    let sparse: std::collections::HashMap<chrono::NaiveDate, u32> =
-        store.plays_per_day(steam_id, start)?.into_iter().collect();
+    let utc_floor = start
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is always valid")
+        .and_utc()
+        - chrono::Duration::days(1);
+    let mut counts: std::collections::HashMap<chrono::NaiveDate, u32> =
+        std::collections::HashMap::new();
+    for ts in store.all_play_dates(steam_id)? {
+        if ts < utc_floor {
+            continue;
+        }
+        let day = crate::day::local_date(ts, tz);
+        if day >= start && day <= today {
+            *counts.entry(day).or_insert(0) += 1;
+        }
+    }
     Ok((0..days)
         .map(|i| {
             let date = start + chrono::Duration::days(i as i64);
-            (date, sparse.get(&date).copied().unwrap_or(0))
+            (date, counts.get(&date).copied().unwrap_or(0))
         })
         .collect())
 }
@@ -316,6 +371,7 @@ mod tests {
 mod week_tests {
     use super::*;
     use crate::types::{BenchmarkProgress, CategoryProgress};
+    use chrono::TimeZone;
 
     fn prog(_bid: i64, scenario: &str, score: i64, rank: i64) -> BenchmarkProgress {
         BenchmarkProgress {
@@ -375,7 +431,14 @@ mod week_tests {
             assert!(store.record_play(sid, &rec(at(day, hour)), csv).unwrap());
         }
 
-        let days = plays_calendar_at(&store, sid, 7, today).unwrap();
+        let days = plays_calendar_in(
+            &store,
+            sid,
+            7,
+            today,
+            &chrono::FixedOffset::east_opt(0).unwrap(),
+        )
+        .unwrap();
         let dates: Vec<chrono::NaiveDate> = days.iter().map(|(d, _)| *d).collect();
         assert_eq!(
             dates,
@@ -389,6 +452,202 @@ mod week_tests {
             vec![0, 0, 2, 0, 0, 1, 0],
             "gap days are zero-filled"
         );
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    fn temp_week_store(tag: &str) -> (crate::store::Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "weekly-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&dir);
+        let store = crate::store::Store::open(&dir).unwrap();
+        (store, dir)
+    }
+
+    fn utc(y: i32, m: u32, day: u32, h: u32, min: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc
+            .with_ymd_and_hms(y, m, day, h, min, 0)
+            .single()
+            .expect("valid utc")
+    }
+
+    fn play_at(
+        store: &crate::store::Store,
+        sid: &str,
+        ts: chrono::DateTime<chrono::Utc>,
+        score: f64,
+    ) {
+        let rec = crate::types::PlayRecord {
+            scenario: "s".into(),
+            played_at: ts,
+            score,
+            hit_count: 10,
+            avg_fps: 240.0,
+            source: crate::types::PlaySource::Csv,
+        };
+        assert!(store
+            .record_play(sid, &rec, &format!("csv-{}", ts.timestamp()))
+            .unwrap());
+    }
+
+    fn offset(hours: i32) -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(hours * 3600).expect("valid offset")
+    }
+
+    fn date(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn plays_calendar_buckets_play_at_23_30_utc_on_next_local_day() {
+        let (store, dir) = temp_week_store("calendar-local");
+        let sid = "76561190000000001";
+        // 23:30 UTC on Sep 10 → 01:30 Sep 11 at +02:00.
+        play_at(&store, sid, utc(2026, 9, 10, 23, 30), 100.0);
+        let today = date(2026, 9, 14); // window Sep 8..=14
+
+        let plus_two: Vec<u32> = plays_calendar_in(&store, sid, 7, today, &offset(2))
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(
+            plus_two,
+            vec![0, 0, 0, 1, 0, 0, 0],
+            "+02:00 moves the play onto Sep 11"
+        );
+
+        let zero: Vec<u32> = plays_calendar_in(&store, sid, 7, today, &offset(0))
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(
+            zero,
+            vec![0, 0, 1, 0, 0, 0, 0],
+            "UTC offset 0 keeps the play on Sep 10"
+        );
+
+        let minus_five: Vec<u32> = plays_calendar_in(&store, sid, 7, today, &offset(-5))
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(
+            minus_five,
+            vec![0, 0, 1, 0, 0, 0, 0],
+            "-05:00 keeps 23:30 UTC on Sep 10 local"
+        );
+
+        // The window is local-day based: a window ending Sep 10 includes the
+        // UTC day but excludes the +02:00 local day Sep 11.
+        let short: Vec<u32> = plays_calendar_in(&store, sid, 7, date(2026, 9, 10), &offset(2))
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(short, vec![0; 7], "Sep 11 local is outside the window");
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn weekly_report_at_buckets_days_played_and_per_day_locally() {
+        let (store, dir) = temp_week_store("weekly-local");
+        let sid = "76561190000000003";
+        // Same UTC day (Sep 10): 21:00Z and 23:30Z. At +02:00 the second play
+        // is already Sep 11 local; at 0 and -05:00 both stay on Sep 10.
+        play_at(&store, sid, utc(2026, 9, 10, 21, 0), 100.0);
+        play_at(&store, sid, utc(2026, 9, 10, 23, 30), 100.0);
+        let now = utc(2026, 9, 14, 12, 0); // since = Sep 7 12:00Z
+
+        let plus_two = weekly_report_at(&store, sid, now, &offset(2)).unwrap();
+        assert_eq!(plus_two.plays, 2);
+        assert_eq!(
+            plus_two.days_played, 2,
+            "Sep 10 23:00 and Sep 11 01:30 local are two days"
+        );
+        assert_eq!(
+            plus_two.plays_per_day,
+            [0, 0, 0, 1, 1, 0, 0],
+            "slots anchor on local Sep 7: Sep 10 → 3, Sep 11 → 4"
+        );
+
+        let zero = weekly_report_at(&store, sid, now, &offset(0)).unwrap();
+        assert_eq!(zero.plays, 2);
+        assert_eq!(zero.days_played, 1);
+        assert_eq!(
+            zero.plays_per_day,
+            [0, 0, 0, 2, 0, 0, 0],
+            "UTC offset 0 reproduces the prior all-on-Sep-10 buckets"
+        );
+
+        let minus_five = weekly_report_at(&store, sid, now, &offset(-5)).unwrap();
+        assert_eq!(minus_five.days_played, 1);
+        assert_eq!(minus_five.plays_per_day, [0, 0, 0, 2, 0, 0, 0]);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn weekly_plays_per_day_index_is_clamped_at_window_edges() {
+        let (store, dir) = temp_week_store("weekly-edges");
+        let sid = "76561190000000004";
+        // now = Sep 14 00:30Z, since = Sep 7 00:30Z. Plays exactly at the
+        // window start and at `now`, plus one just before the window.
+        play_at(&store, sid, utc(2026, 9, 7, 0, 29), 100.0); // excluded
+        play_at(&store, sid, utc(2026, 9, 7, 0, 30), 100.0); // boundary in
+        play_at(&store, sid, utc(2026, 9, 14, 0, 30), 100.0); // `now` in
+        let now = utc(2026, 9, 14, 0, 30);
+
+        for hours in [14, 0, -12] {
+            let rep = weekly_report_at(&store, sid, now, &offset(hours)).unwrap();
+            assert_eq!(
+                rep.plays, 2,
+                "offset {hours}: instant filter excludes the early play"
+            );
+            let total: u32 = rep.plays_per_day.iter().sum();
+            assert_eq!(
+                total, 2,
+                "offset {hours}: every in-window play lands in a slot"
+            );
+            assert!(
+                rep.plays_per_day[0] >= 1 && rep.plays_per_day[6] >= 1,
+                "offset {hours}: boundary plays clamp into slots 0 and 6: {:?}",
+                rep.plays_per_day
+            );
+        }
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn dst_adjacent_pair_buckets_with_each_instant_offset() {
+        let a = utc(2026, 3, 28, 23, 30); // +01:00 → Mar 29 00:30
+        let b = utc(2026, 3, 29, 22, 30); // +02:00 → Mar 30 00:30
+        assert_eq!(crate::day::local_date(a, &offset(1)), date(2026, 3, 29));
+        assert_eq!(crate::day::local_date(b, &offset(2)), date(2026, 3, 30));
+        // Same pair through the calendar: each timestamp converts with its
+        // own DST offset, so both land on the day after their UTC date.
+        let (store, dir) = temp_week_store("weekly-dst");
+        let sid_a = "76561190000000005";
+        let sid_b = "76561190000000006";
+        play_at(&store, sid_a, a, 100.0);
+        play_at(&store, sid_b, b, 100.0);
+        let days_a: Vec<u32> = plays_calendar_in(&store, sid_a, 3, date(2026, 3, 29), &offset(1))
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(days_a, vec![0, 0, 1], "a lands on Mar 29 with +01:00");
+        let days_b: Vec<u32> = plays_calendar_in(&store, sid_b, 3, date(2026, 3, 30), &offset(2))
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(days_b, vec![0, 0, 1], "b lands on Mar 30 with +02:00");
         let _ = std::fs::remove_file(&dir);
     }
 

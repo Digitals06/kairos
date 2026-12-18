@@ -9,6 +9,7 @@ pub mod consistency;
 pub mod csv_ingest;
 pub mod custom;
 pub mod dashboard;
+pub mod day;
 pub mod error;
 pub mod grind;
 pub mod http;

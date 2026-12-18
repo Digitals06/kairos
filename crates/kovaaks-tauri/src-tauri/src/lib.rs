@@ -1880,9 +1880,10 @@ pub mod commands {
         Ok(WeeklyReportDto::from(report))
     }
 
-    /// Six-week streak calendar: plays per UTC day from the local plays table.
-    /// Cheap enough to refresh on its own after `local-plays-updated` (one
-    /// grouped query), unlike the merged-series weekly report.
+    /// Six-week streak calendar: plays per local calendar day from the local
+    /// plays table. Cheap enough to refresh on its own after
+    /// `local-plays-updated` (one query + per-timestamp bucketing), unlike the
+    /// merged-series weekly report.
     #[tauri::command]
     pub async fn plays_calendar(state: State<'_, AppState>) -> Result<PlaysCalendarDto, String> {
         let steam_id = steam_id_of(&state)?;

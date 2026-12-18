@@ -580,8 +580,9 @@ impl Store {
         history_inner(&conn, steam_id, benchmark_id)
     }
 
-    /// Newest snapshot for (steam_id, benchmark_id) if any.
-    /// All play timestamps for a player, ascending (for streak analytics).
+    /// All play timestamps for a player, ascending, as UTC instants. The store
+    /// returns instants only; local-day bucketing is caller policy (see
+    /// `crate::day`).
     pub fn all_play_dates(&self, steam_id: &str) -> Result<Vec<chrono::DateTime<chrono::Utc>>> {
         let conn = self.lock();
         let mut stmt =
@@ -594,40 +595,6 @@ impl Store {
                 chrono::DateTime::parse_from_rfc3339(s)
                     .map(|dt| dt.with_timezone(&chrono::Utc))
                     .map_err(|e| crate::error::Error::Decode(format!("bad played_at {s}: {e}")))
-            })
-            .collect()
-    }
-
-    /// Plays per UTC calendar day since `since_date` (inclusive), ascending.
-    ///
-    /// One `GROUP BY date(played_at)` pass over the local plays table — the
-    /// calendar heatmap's bulk query. Days with no plays are omitted; callers
-    /// densify their own window (see `weekly::plays_calendar_at`).
-    ///
-    /// `played_at` is stored as RFC3339 UTC, so SQLite's `date()` yields the
-    /// same day `date_naive()` would after parsing.
-    pub fn plays_per_day(
-        &self,
-        steam_id: &str,
-        since_date: chrono::NaiveDate,
-    ) -> Result<Vec<(chrono::NaiveDate, u32)>> {
-        let conn = self.lock();
-        let since = since_date.format("%Y-%m-%d").to_string();
-        let mut stmt = conn.prepare(
-            "SELECT date(played_at) AS day, COUNT(*)
-             FROM plays WHERE steam_id = ?1 AND played_at >= ?2
-             GROUP BY day ORDER BY day",
-        )?;
-        let rows = stmt
-            .query_map(params![steam_id, since], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<(String, i64)>, _>>()?;
-        rows.into_iter()
-            .map(|(day, count)| {
-                chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d")
-                    .map(|date| (date, count.max(0) as u32))
-                    .map_err(|e| crate::error::Error::Decode(format!("bad play day {day}: {e}")))
             })
             .collect()
     }
