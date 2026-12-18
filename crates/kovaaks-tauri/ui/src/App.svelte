@@ -18,6 +18,7 @@ import { listen } from '@tauri-apps/api/event'
     quitApp,
     getBenchmarkDetail,
     toggleFavorite,
+    takeOpenBenchmark,
     exportBackup,
     exportSeriesCsv,
     type BenchmarkCard,
@@ -312,6 +313,32 @@ import { listen } from '@tauri-apps/api/event'
     }
   }
 
+  // Jump-list Favorites and --open-benchmark launch flags ask for a detail
+  // page. The backend queues the id and emits this event; whichever of the
+  // boot path or this listener runs first consumes the queue exactly once.
+  async function openPendingBenchmark() {
+    try {
+      const benchmarkId = await takeOpenBenchmark()
+      if (benchmarkId !== null) {
+        settingsOpen = false
+        customOpen = false
+        shareOpen = false
+        closeAnalytics()
+        openDetail(benchmarkId)
+      }
+    } catch {
+      /* launch hints are best-effort */
+    }
+  }
+
+  $effect(() => {
+    let unlisten: (() => void) | undefined
+    listen<number>('open-benchmark', () => {
+      void openPendingBenchmark()
+    }).then((fn) => (unlisten = fn))
+    return () => unlisten?.()
+  })
+
   function onWindowClick(e: MouseEvent) {
     if (settingsOpen && settingsEl && !settingsEl.contains(e.target as Node)) {
       settingsOpen = false
@@ -424,6 +451,7 @@ import { listen } from '@tauri-apps/api/event'
 
   onMount(async () => {
     void loadUpdateStatus()
+    void openPendingBenchmark()
     try {
       profile = await getProfile()
     } catch (err) {
@@ -451,6 +479,7 @@ import { listen } from '@tauri-apps/api/event'
     showOverview()
     refreshLastSynced()
     loadOverview()
+    void openPendingBenchmark()
   }
 
   // --- detail drill-down (client-side state, no router lib) -------------------

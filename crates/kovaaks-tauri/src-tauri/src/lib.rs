@@ -21,6 +21,8 @@ use kovaaks_core::{
 
 use tauri::Manager;
 
+mod instance;
+mod jumplist;
 mod stats_detect;
 mod update_check;
 mod watcher;
@@ -792,6 +794,10 @@ pub struct AppState {
     pub weekly_cache: std::sync::Arc<
         std::sync::Mutex<Option<(std::time::Instant, kovaaks_core::weekly::WeeklyReport)>>,
     >,
+    /// Benchmark the shell was asked to open from a launch flag or the jump
+    /// list. The overview consumes it once it has loaded (a second-instance
+    /// event may arrive before the webview registers its listener).
+    pub pending_open_benchmark: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
 }
 
 impl AppState {
@@ -852,6 +858,82 @@ impl AppState {
     pub(crate) fn stats_dir(&self) -> PathBuf {
         let settings = self.load_settings();
         crate::stats_detect::resolve_stats_dir(Some(settings.stats_dir.as_str()))
+    }
+}
+
+/// Rebuild the Windows taskbar jump list from the player's favorites.
+/// Log-and-ignore: a shell failure never interrupts startup or a favorite
+/// toggle.
+fn refresh_jump_list(state: &AppState) {
+    let Ok(Some(profile)) = state.profile() else {
+        return;
+    };
+    let Ok(favorites) = state.store.favorites(&profile.steam_id) else {
+        return;
+    };
+    let custom = if favorites.iter().any(|id| *id < 0) {
+        state
+            .store
+            .custom_benches(&profile.steam_id)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut labeled: Vec<(i64, String)> = Vec::new();
+    for id in favorites {
+        let title = if id < 0 {
+            custom
+                .iter()
+                .find(|row| -row.id == id)
+                .map(|row| row.name.clone())
+        } else {
+            state
+                .registry
+                .by_id(id as u64)
+                .map(|(bench, difficulty)| format!("{} - {}", bench.name, difficulty.name))
+        };
+        if let Some(title) = title {
+            labeled.push((id, title));
+        }
+    }
+    let items = jumplist::favorite_jump_items(&labeled);
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kairos.exe"));
+    jumplist::refresh(&exe, &items);
+}
+
+/// Bring the main window to the foreground (second-instance launch).
+pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Execute a launch flag (`--launch-kovaaks` / `--open-benchmark <id>`).
+pub(crate) fn perform_launch(app: &tauri::AppHandle, action: instance::LaunchAction) {
+    match instance::route_launch(&action) {
+        instance::LaunchRoute::OpenKovaaks => open_url(&kovaaks_open_uri()),
+        instance::LaunchRoute::ShowBenchmark(id) => {
+            focus_main_window(app);
+            if let Ok(mut pending) = app.state::<AppState>().pending_open_benchmark.lock() {
+                *pending = Some(id);
+            }
+            use tauri::Emitter;
+            let _ = app.emit("open-benchmark", id);
+        }
+    }
+}
+
+/// A later launch (`kairos.exe <flags>`) handed its arguments to us: show
+/// the window first, then perform the requested action.
+pub(crate) fn dispatch_instance_action(
+    app: &tauri::AppHandle,
+    action: Option<instance::LaunchAction>,
+) {
+    focus_main_window(app);
+    if let Some(action) = action {
+        perform_launch(app, action);
     }
 }
 
@@ -2061,19 +2143,31 @@ pub mod commands {
             .store
             .favorites(&steam_id)
             .map_err(|e| e.to_string())?;
-        if favorites.contains(&benchmark_id) {
+        let now_favorite = if favorites.contains(&benchmark_id) {
             state
                 .store
                 .remove_favorite(&steam_id, benchmark_id)
                 .map_err(|e| e.to_string())?;
-            Ok(false)
+            false
         } else {
             state
                 .store
                 .add_favorite(&steam_id, benchmark_id)
                 .map_err(|e| e.to_string())?;
-            Ok(true)
-        }
+            true
+        };
+        refresh_jump_list(state.inner());
+        Ok(now_favorite)
+    }
+
+    /// Consume the benchmark a launch flag / jump-list click asked to open.
+    #[tauri::command]
+    pub fn take_open_benchmark(state: State<'_, AppState>) -> Option<i64> {
+        state
+            .pending_open_benchmark
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take())
     }
 
     // ---------------------------------------------------------------------
@@ -2489,6 +2583,7 @@ pub mod commands {
             .store
             .delete_custom_bench(&steam_id, rowid)
             .map_err(|e| e.to_string())?;
+        refresh_jump_list(state.inner());
         Ok(())
     }
 
@@ -2969,6 +3064,13 @@ pub mod commands {
 
 /// Tauri entry point: state, setup hooks, command registration.
 pub fn run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let port_file = db_path().with_file_name("instance.port");
+    let listener = match instance::claim(&port_file, &args) {
+        instance::InstanceClaim::Primary(listener) => listener,
+        instance::InstanceClaim::Secondary => return,
+    };
+    let initial_action = instance::parse_launch_action(&args);
     let store = Store::open(&db_path()).expect("open sqlite store");
     csv_ingest::ensure_cutoff(&store).expect("seed first-run csv cutoff");
     // Runtime registry override: fetched from evxl on a previous launch.
@@ -2979,6 +3081,11 @@ pub fn run() {
     let scan_store = store.clone();
     tauri::Builder::default()
         .setup(move |app| {
+            // Later launches hand their flags to this process and exit.
+            if let Some(listener) = listener {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || instance::serve(listener, handle));
+            }
             // First-run CSV scan in the background (tolerates a missing
             // KovaaK's install; no-ops until a profile is connected).
             tauri::async_runtime::spawn_blocking(move || run_csv_scan(&scan_store));
@@ -3023,9 +3130,13 @@ pub fn run() {
             }
             // Live CSV watcher: emits local-plays-updated when new plays land.
             let state = app.state::<AppState>().inner().clone();
+            refresh_jump_list(&state);
             watcher::spawn(app.handle().clone(), state);
             // Update chip: deferred, cached (24h) and opt-out-able.
             update_check::spawn_launch_check(app.handle().clone());
+            if let Some(action) = initial_action {
+                perform_launch(app.handle(), action);
+            }
             // Registry update check (background, silent on failure): new
             // benchmark seasons arrive without waiting on a rebuild.
             tauri::async_runtime::spawn(async move {
@@ -3049,6 +3160,7 @@ pub fn run() {
             registry,
             evxl: EvxlClient::new().expect("evxl http client"),
             weekly_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            pending_open_benchmark: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
         // Close-to-tray: the X hides the window instead of exiting so the
         // CSV watcher keeps the sheet fresh while KovaaK's runs. Quit
@@ -3085,6 +3197,7 @@ pub fn run() {
             commands::launch_benchmark,
             commands::reconcile,
             commands::toggle_favorite,
+            commands::take_open_benchmark,
             commands::goals,
             commands::set_goal,
             commands::clear_goal,

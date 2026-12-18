@@ -184,6 +184,11 @@ export function toggleFavorite(benchmarkId: number): Promise<boolean> {
   return invoke('toggle_favorite', { benchmarkId })
 }
 
+/** Consume a benchmark requested by a launch flag or a jump-list click. */
+export function takeOpenBenchmark(): Promise<number | null> {
+  return invoke('take_open_benchmark')
+}
+
 export function dashboardRollup(): Promise<DashboardFamilies> {
   return invoke('dashboard_rollup')
 }

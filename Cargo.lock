@@ -1884,6 +1884,7 @@ dependencies = [
  "tauri-build",
  "tokio",
  "ts-rs",
+ "windows",
 ]
 
 [[package]]
